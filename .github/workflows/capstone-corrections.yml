@@ -1,0 +1,24 @@
+name: Corrected Django Docker evidence
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/capstone-corrections.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build djangoserver
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          printf '%s\n' 'docker build -t djangoserver .' 'exit $?' | script -q -e -c 'env PS1="capstone$ " bash --noprofile --norc -i' /dev/null | tee evidence/deploy-getdjango-1
+          docker image inspect djangoserver --format '{{.Id}}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corrected-django-evidence
+          path: evidence/
