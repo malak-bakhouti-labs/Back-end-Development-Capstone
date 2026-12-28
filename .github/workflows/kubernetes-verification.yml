@@ -1,0 +1,78 @@
+name: Kubernetes local deployment verification
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/kubernetes-verification.yml'
+permissions:
+  contents: read
+jobs:
+  kubernetes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: capstone
+      - name: Build and load image into local Kubernetes cluster
+        run: |
+          docker build -t concert:ci .
+          kind load docker-image concert:ci --name capstone
+      - name: Apply Kubernetes manifest and verify rollout
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          (
+            set -x
+            kubectl config current-context
+            kubectl apply -f deployment.yml
+            kubectl rollout status deployment/djangoserver --timeout=180s
+            kubectl get deployment,service,pods
+          ) 2>&1 | tee evidence/deploy-getdjango-3
+          kubectl exec deployment/djangoserver -- python manage.py shell -c 'from concert.models import Concert; Concert.objects.get_or_create(concert_name="Coachella 2023", defaults={"duration":72,"city":"Indio, California","date":"2023-04-14"})'
+      - name: Install browser tooling
+        run: |
+          python -m pip install playwright pillow
+          python -m playwright install --with-deps chromium
+      - name: Capture actual deployed application via Kubernetes port forwarding
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl port-forward service/djangoserver 8080:8080 > /tmp/kube-port-forward.log 2>&1 &
+          for i in {1..30}; do
+            if curl -fsS http://127.0.0.1:8080/ > /dev/null; then break; fi
+            sleep 1
+          done
+          cat > /tmp/kube-browser.py <<'PY'
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+          from PIL import ImageGrab
+          base = 'http://127.0.0.1:8080'
+          pages = [('/', 'deploy-getdjango-4.jpg', None), ('/songs', 'deploy-getdjango-5.jpg', 'Capstone demo song'), ('/photos', 'deploy-getdjango-6.jpg', 'Indio'), ('/admin/login/', 'deploy-getdjango-7.jpg', None), ('/concerts', 'deploy-getdjango-8.jpg', 'Coachella 2023')]
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=False, args=['--window-position=0,0','--window-size=1440,1000'])
+              page = browser.new_page(no_viewport=True)
+              for path, filename, marker in pages:
+                  response = page.goto(base + path, wait_until='networkidle')
+                  assert response.status == 200, (path, response.status)
+                  if marker:
+                      page.get_by_text(marker, exact=False).first.wait_for(state='visible')
+                  if path == '/photos':
+                      assert page.locator('img.card-img-top').evaluate('(img) => img.complete && img.naturalWidth > 0')
+                  if path == '/admin/login/':
+                      assert page.locator('input[name=username]').is_visible()
+                  page.wait_for_timeout(1000)
+                  ImageGrab.grab().convert('RGB').save(Path('evidence')/filename, quality=95)
+                  print('Captured', filename, 'from', page.url, 'through kind cluster')
+              browser.close()
+          PY
+          xvfb-run -a -s '-screen 0 1440x1000x24' python /tmp/kube-browser.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kubernetes-local-evidence
+          path: evidence/
