@@ -1,75 +1,92 @@
+import os
 from django.contrib.auth import login, logout
-from django.contrib.auth.models import User
-from django.http import HttpResponseRedirect, HttpResponse
-from django.shortcuts import get_object_or_404
-from django.shortcuts import render
-from django.urls import reverse
-from django.contrib.auth.hashers import make_password
-
-from concert.forms import LoginForm, SignUpForm
+from django.contrib.auth.forms import UserCreationForm
+from django.contrib.auth.decorators import login_required
+from django.http import HttpResponseBadRequest
+from django.shortcuts import get_object_or_404, redirect, render
+from django.templatetags.static import static
+from django.views.decorators.http import require_POST
+from concert.forms import LoginForm
 from concert.models import Concert, ConcertAttending
-import requests as req
+import requests
 
-
-# Create your views here.
 
 def signup(request):
-    pass
+    form = UserCreationForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        user = form.save()
+        login(request, user)
+        return redirect("index")
+    return render(request, "signup.html", {"form": form})
 
 
 def index(request):
     return render(request, "index.html")
 
 
+def _records(url, key, demo):
+    if not url:
+        return demo
+    response = requests.get(url, timeout=5)
+    response.raise_for_status()
+    data = response.json()
+    if isinstance(data, dict):
+        data = data.get(key, [])
+    return data if isinstance(data, list) else []
+
+
 def songs(request):
-    # songs = {"songs":[]}
-    # return render(request, "songs.html", {"songs": [insert list here]})
-    pass
+    demo = [{"id": 1, "title": "Capstone demo song", "lyrics": "Original demonstration text for the song modal."}]
+    try:
+        records = _records(os.getenv("SONGS_URL"), "songs", demo)
+    except (requests.RequestException, ValueError):
+        return render(request, "songs.html", {"songs": []}, status=503)
+    return render(request, "songs.html", {"songs": records})
 
 
 def photos(request):
-    # photos = []
-    # return render(request, "photos.html", {"photos": photos})
-    pass
+    demo = [{"id": 1, "pic_url": static("images/img.jpeg"), "event_date": "2023-04-14", "event_city": "Indio", "event_state": "California"}]
+    try:
+        records = _records(os.getenv("PICTURES_URL"), "pictures", demo)
+    except (requests.RequestException, ValueError):
+        return render(request, "photos.html", {"photos": []}, status=503)
+    return render(request, "photos.html", {"photos": records})
+
 
 def login_view(request):
-    pass
+    form = LoginForm(request, data=request.POST if request.method == "POST" else None)
+    if request.method == "POST" and form.is_valid():
+        login(request, form.get_user())
+        return redirect("index")
+    return render(request, "login.html", {"form": form})
+
 
 def logout_view(request):
-    pass
+    logout(request)
+    return redirect("index")
+
 
 def concerts(request):
-    pass
+    records = []
+    for item in Concert.objects.all().order_by("date"):
+        attendee = item.attendee.filter(user=request.user).first() if request.user.is_authenticated else None
+        records.append({"concert": item, "status": attendee.attending if attendee else "-"})
+    return render(request, "concerts.html", {"concerts": records})
 
 
+@login_required(login_url="login")
 def concert_detail(request, id):
-    if request.user.is_authenticated:
-        obj = Concert.objects.get(pk=id)
-        try:
-            status = obj.attendee.filter(user=request.user).first().attending
-        except:
-            status = "-"
-        return render(request, "concert_detail.html", {"concert_details": obj, "status": status, "attending_choices": ConcertAttending.AttendingChoices.choices})
-    else:
-        return HttpResponseRedirect(reverse("login"))
-    pass
+    obj = get_object_or_404(Concert, pk=id)
+    attendee = obj.attendee.filter(user=request.user).first()
+    return render(request, "concert_detail.html", {"concert_details": obj, "status": attendee.attending if attendee else "-", "attending_choices": ConcertAttending.AttendingChoices.choices})
 
 
+@login_required(login_url="login")
+@require_POST
 def concert_attendee(request):
-    if request.user.is_authenticated:
-        if request.method == "POST":
-            concert_id = request.POST.get("concert_id")
-            attendee_status = request.POST.get("attendee_choice")
-            concert_attendee_object = ConcertAttending.objects.filter(
-                concert_id=concert_id, user=request.user).first()
-            if concert_attendee_object:
-                concert_attendee_object.attending = attendee_status
-                concert_attendee_object.save()
-            else:
-                ConcertAttending.objects.create(concert_id=concert_id,
-                                                user=request.user,
-                                                attending=attendee_status)
-
-        return HttpResponseRedirect(reverse("concerts"))
-    else:
-        return HttpResponseRedirect(reverse("index"))
+    choice = request.POST.get("attendee_choice")
+    if choice not in ConcertAttending.AttendingChoices.values:
+        return HttpResponseBadRequest("Invalid attendance choice")
+    concert = get_object_or_404(Concert, pk=request.POST.get("concert_id"))
+    ConcertAttending.objects.update_or_create(concert=concert, user=request.user, defaults={"attending": choice})
+    return redirect("concerts")
